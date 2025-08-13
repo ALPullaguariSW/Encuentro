@@ -1,0 +1,398 @@
+version: '3.8'
+
+services:
+  # =====================================================
+  # INFRAESTRUCTURA - BASE DE DATOS
+  # =====================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: encuentro-postgres
+    environment:
+      POSTGRES_DB: encuentro_db
+      POSTGRES_USER: encuentro_user
+      POSTGRES_PASSWORD: encuentro_password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/databases/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U encuentro_user -d encuentro_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # =====================================================
+  # INFRAESTRUCTURA - CACHE
+  # =====================================================
+  redis:
+    image: redis:7-alpine
+    container_name: encuentro-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # =====================================================
+  # INFRAESTRUCTURA - MESSAGE BROKER (TEMPORALMENTE DESHABILITADO)
+  # =====================================================
+  # rabbitmq:
+  #   image: rabbitmq:3-management-alpine
+  #   container_name: encuentro-rabbitmq
+  #   environment:
+  #     RABBITMQ_DEFAULT_USER: guest
+  #     RABBITMQ_DEFAULT_PASS: guest
+  #     RABBITMQ_DEFAULT_VHOST: /
+  #   ports:
+  #     - "5672:5672"   # AMQP
+  #     - "15672:15672" # Management UI
+  #   volumes:
+  #     - rabbitmq_data:/var/lib/rabbitmq
+  #   networks:
+  #     - encuentro_network
+  #   healthcheck:
+  #     test: ["CMD", "rabbitmq-diagnostics", "ping"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 30s
+  #   restart: unless-stopped
+
+  # =====================================================
+  # INFRAESTRUCTURA - SERVICE DISCOVERY (TEMPORALMENTE DESHABILITADO)
+  # =====================================================
+  # consul:
+  #   image: consul:1.15
+  #   container_name: encuentro-consul
+  #   ports:
+  #     - "8500:8500"   # Web UI
+  #     - "8600:8600/udp" # DNS
+  #     - "8600:8600/tcp" # DNS TCP
+  #   volumes:
+  #     - consul_data:/consul/data
+  #   networks:
+  #     - encuentro_network
+  #   command: agent -server -bootstrap-expect=1 -ui -client=0.0.0.0 -bind=0.0.0.0 -advertise=127.0.0.1
+  #   healthcheck:
+  #     test: ["CMD", "consul", "members"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 30s
+  #   restart: unless-stopped
+
+  # =====================================================
+  # API GATEWAY
+  # =====================================================
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-api-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - REDIS_URL=redis://redis:6379
+      - LOG_LEVEL=INFO
+      - ENVIRONMENT=development
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  # =====================================================
+  # MICROSERVICIOS
+  # =====================================================
+  ms-auth:
+    build:
+      context: ./microservices/ms-auth
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-auth
+    ports:
+      - "8001:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-auth
+      - SERVICE_PORT=8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  ms-eventos:
+    build:
+      context: ./microservices/ms-eventos
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-eventos
+    ports:
+      - "8002:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-eventos
+      - SERVICE_PORT=8000
+      - AUTH_SERVICE_URL=http://ms-auth:8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+      ms-auth:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  ms-localidades:
+    build:
+      context: ./microservices/ms-localidades
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-localidades
+    ports:
+      - "8003:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-localidades
+      - SERVICE_PORT=8000
+      - AUTH_SERVICE_URL=http://ms-auth:8000
+      - EVENTOS_SERVICE_URL=http://ms-eventos:8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+      ms-auth:
+        condition: service_healthy
+      ms-eventos:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  ms-compras:
+    build:
+      context: ./microservices/ms-compras
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-compras
+    ports:
+      - "8004:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-compras
+      - SERVICE_PORT=8000
+      - AUTH_SERVICE_URL=http://ms-auth:8000
+      - EVENTOS_SERVICE_URL=http://ms-eventos:8000
+      - LOCALIDADES_SERVICE_URL=http://ms-localidades:8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+      ms-auth:
+        condition: service_healthy
+      ms-eventos:
+        condition: service_healthy
+      ms-localidades:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  ms-notificaciones:
+    build:
+      context: ./microservices/ms-notificaciones
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-notificaciones
+    ports:
+      - "8005:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-notificaciones
+      - SERVICE_PORT=8000
+      - AUTH_SERVICE_URL=http://ms-auth:8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+      ms-auth:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  ms-sync:
+    build:
+      context: ./microservices/ms-sync
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11-slim"
+    container_name: encuentro-ms-sync
+    ports:
+      - "8006:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://encuentro_user:encuentro_password@postgres:5432/encuentro_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      - SERVICE_NAME=ms-sync
+      - SERVICE_PORT=8000
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - encuentro_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+# =====================================================
+# VOLUMENES
+# =====================================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  rabbitmq_data:
+    driver: local
+  consul_data:
+    driver: local
+
+# =====================================================
+# REDES
+# =====================================================
+networks:
+  encuentro_network:
+    driver: bridge
